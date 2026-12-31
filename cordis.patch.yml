@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-topic-router
+      name: 'dsh-topic-router'
