@@ -29,8 +29,8 @@ function findNode(node, predicate) {
 
 function makeHarness(classifyTarget, options = {}) {
   const calls = {
-    send: [], open: [], create: [], refresh: 0, retain: [], release: [], classifyBodies: [],
-    slot: null, slots: {}, list: 0, panels: [], scheduleEdits: [],
+    send: [], open: [], create: [], refresh: 0, retain: [], release: [],
+    classifyBodies: [], slot: null, list: 0, merge: [],
   };
   const snapshots = {};
   for (const id of ['s-old', 's-new']) snapshots[id] = { pendingSubmissions: options.pending?.[id] || [] };
@@ -90,6 +90,7 @@ function makeHarness(classifyTarget, options = {}) {
 
   const ctx = {
     conversation,
+    workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: options.archivedIds || [] }) } },
     remote: {
       session: {
         list() {
@@ -104,40 +105,13 @@ function makeHarness(classifyTarget, options = {}) {
           ] } });
         },
       },
-      schedule: {
-        async catalog() {
-          return { ok: true, value: options.scheduleTasks || [] };
-        },
-        async edit(request) {
-          calls.scheduleEdits.push(request);
-          if (options.onScheduleEdit) return options.onScheduleEdit(request);
-          const task = (options.scheduleTasks || []).find((item) => item.id === request.id) || {};
-          return {
-            ok: true,
-            value: {
-              ...task,
-              target: { kind: 'session', sessionId: request.patch.target.sessionId },
-              updatedAt: '2026-12-31T14:00:00.000Z',
-            },
-          };
-        },
-      },
-      $on() { return () => {}; },
     },
     sessions,
-    layout: { selectPanel(id) { calls.panels.push(id); } },
     uiWorkspace: { openSession(id) { calls.open.push(id); return Promise.resolve(); } },
     slots: {
       inject(name, fn) { fn(); },
       register(spec, component) {
-        const entry = {
-          name: spec.name, id: spec.id, key: spec.key, order: spec.order,
-          label: spec.label, component,
-        };
-        calls.slots[spec.name + ':' + (spec.id ?? spec.key)] = entry;
-        if (spec.name === 'conversation.composer.dock' && spec.id === 'topic-router-status') {
-          calls.slot = entry;
-        }
+        calls.slot = { name: spec.name, id: spec.id, order: spec.order, component };
         return () => {};
       },
     },
@@ -161,6 +135,19 @@ function makeHarness(classifyTarget, options = {}) {
       const text = typeof decision === 'string' ? decision : JSON.stringify(decision);
       return { json: async () => ({ ok: true, text }) };
     }
+    if (url === '/topic-router/merge') {
+      const body = JSON.parse(opts.body);
+      calls.merge.push(body);
+      const result = options.mergeResult
+        ? await options.mergeResult(body)
+        : {
+          ok: true, moved: 1,
+          source: { sessionId: body.sourceSessionId },
+          target: { sessionId: body.targetSessionId, title: '原会话' },
+          cleanup: 'archived',
+        };
+      return { json: async () => result };
+    }
     throw new Error('unexpected fetch ' + url);
   };
 
@@ -174,10 +161,25 @@ function makeHarness(classifyTarget, options = {}) {
   };
 }
 
+const hookStore = { states: [], index: 0 };
 const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
-  useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+  useState: (init) => {
+    const index = hookStore.index++;
+    if (!(index in hookStore.states)) hookStore.states[index] = typeof init === 'function' ? init() : init;
+    return [hookStore.states[index], (next) => {
+      hookStore.states[index] = typeof next === 'function' ? next(hookStore.states[index]) : next;
+    }];
+  },
   useEffect: (fn) => { fn(); },
+  render(component) {
+    hookStore.index = 0;
+    return component();
+  },
+  resetHooks() {
+    hookStore.states = [];
+    hookStore.index = 0;
+  },
 };
 
 let lastModule = null;
@@ -211,7 +213,18 @@ function callSend(harness, sessionId, text, extra = {}) {
 async function run() {
   // 1. current decision stays in current session, no navigation, cleanup restores prototype method
   {
-    const h = makeHarness('current');
+    const h = makeHarness('current', {
+      archivedIds: ['s-archived'],
+      listRows: {
+        's-cur': { id: 's-cur', title: '当前任务', displayTitle: '当前任务', cwd: 'C:/wk', blank: false, updatedAt: 300 },
+        's-old': { id: 's-old', title: '旧任务', displayTitle: '旧任务', blank: false, updatedAt: 200 },
+        's-side': {
+          id: 's-side', title: 'Side conversation', displayTitle: 'Side conversation',
+          blank: false, updatedAt: 150, parentId: 's-cur', origin: 'side',
+        },
+        's-archived': { id: 's-archived', title: '已归档旧会话', displayTitle: '已归档旧会话', blank: false, updatedAt: 120 },
+      },
+    });
     mod.apply(h.ctx);
     const accepted = { count: 0 };
     const outcome = await callSend(h, 's-cur', '帮我处理一个具体话题', { accept: () => { accepted.count++; } });
@@ -341,10 +354,11 @@ async function run() {
   {
     const h = makeHarness('current');
     const entries = [
-      { type: 'event', event: { type: 'user/message', data: { content: [{ type: 'text', text: '第一问' }] } } },
+      { type: 'event', event: { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第一问' }] } } },
       { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第一答' }] }, turn: 1, step: 1 } } },
       { type: 'transient', event: { type: 'assistant/live-chunk', data: {} } },
-      { type: 'event', event: { type: 'user/message', data: { content: [{ type: 'text', text: '第二问' }] } } },
+      { type: 'event', event: { type: 'user/message', data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>隐藏提醒</system-reminder>' }] } } },
+      { type: 'event', event: { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第二问' }] } } },
     ];
     mod.apply(h.ctx);
     await callSend(h, 's-cur', '结合刚才的讨论继续', { entries });
@@ -488,134 +502,104 @@ async function run() {
     h.cleanup();
   }
 
-  // 15. relink target discovery skips blanks/subagents and prefers the router session
+  // 15. relink phrases are recognized as correction commands, not new topics
   {
     const internals = mod.__internals;
-    const snapshot = {
-      ids: ['s-old', 's-router', 's-blank', 's-child', 's-query'],
-      byId: {
-        's-old': { id: 's-old', title: '旧任务', blank: false, updatedAt: 100 },
-        's-router': { id: 's-router', displayTitle: '话题路由器（dsh-topic-router）', blank: false, updatedAt: 300 },
-        's-blank': { id: 's-blank', title: '', blank: true, updatedAt: 500 },
-        's-child': { id: 's-child', title: '话题路由器子任务', blank: false, parentSessionId: 's-router', updatedAt: 600 },
-        's-query': { id: 's-query', title: '话题路由器类插件查询', blank: false, updatedAt: 400 },
-      },
-    };
-    const options = internals.collectSessionOptions(snapshot);
-    assert.deepEqual(options.map((item) => item.sessionId), ['s-query', 's-router', 's-old']);
-    assert.equal(options.find((item) => item.sessionId === 's-router').title, '话题路由器（dsh-topic-router）');
-    assert.equal(internals.findRouterSession(options).sessionId, 's-router');
-    assert.equal(internals.findRouterSession([
-      { sessionId: 's-other', title: '普通话题' },
-    ]), null);
-    assert.equal(internals.taskTargetTitle({ target: { kind: 'session', sessionId: 's-router' } }, options), '「话题路由器（dsh-topic-router）」');
-    assert.equal(internals.taskTargetTitle({ target: { kind: 'session', sessionId: 'missing' } }, options), '会话 missing');
-    assert.equal(internals.taskTargetTitle({ target: { kind: 'new_once' } }, options), '首次运行时新建会话');
+    for (const phrase of ['关联回去', '请帮我关联回去。', '把这次对话并回原会话', '合并回原来的对话', '搬回原会话吧', '回到话题路由器']) {
+      assert.equal(internals.isRelinkCommand(phrase), true, 'should recognize: ' + phrase);
+    }
+    for (const phrase of ['关联', '把任务关联回去', '并回什么', '回到正题', '继续']) {
+      assert.equal(internals.isRelinkCommand(phrase), false, 'should not recognize: ' + phrase);
+    }
   }
 
-  // 16. relinking only submits the target patch and surfaces conflict/missing/network errors
+  // 16. a new routed conversation remembers its origin and offers “并回原会话”
   {
-    const internals = mod.__internals;
-    const task = {
-      id: 'task-weekly', title: '话题路由器 GitHub 每周反馈汇总',
-      status: 'active', target: { kind: 'new', create: { title: '反馈' } },
-      updatedAt: '2026-12-31T13:00:00.000Z',
-    };
-    const edits = [];
-    const ok = await internals.relinkScheduleTask({
-      remote: { schedule: { edit: async (request) => {
-        edits.push(request);
-        return { ok: true, value: { ...task, target: request.patch.target, updatedAt: '2026-12-31T14:00:00.000Z' } };
-      } } },
-    }, task, 's-router');
-    assert.equal(ok.ok, true);
-    assert.deepEqual(edits, [{
-      id: 'task-weekly', action: 'update', patch: { target: { kind: 'session', sessionId: 's-router' } },
-      expectedUpdatedAt: '2026-12-31T13:00:00.000Z',
-    }]);
-    assert.deepEqual(ok.task.target, { kind: 'session', sessionId: 's-router' });
-
-    const conflict = await internals.relinkScheduleTask({
-      remote: { schedule: { edit: async () => ({ ok: true, value: { code: 'schedule_conflict' } }) } },
-    }, task, 's-router');
-    assert.equal(conflict.ok, false);
-    assert.equal(conflict.kind, 'conflict');
-    assert.match(conflict.message, /刷新/);
-
-    const missing = await internals.relinkScheduleTask({
-      remote: { schedule: { edit: async () => ({ ok: true, value: { code: 'schedule_not_found' } }) } },
-    }, task, 's-router');
-    assert.equal(missing.ok, false);
-    assert.equal(missing.kind, 'missing');
-
-    const failed = await internals.relinkScheduleTask({
-      remote: { schedule: { edit: async () => ({ ok: false, error: { message: 'network down' } }) } },
-    }, task, 's-router');
-    assert.equal(failed.ok, false);
-    assert.match(failed.message, /network down/);
-  }
-
-  // 17. task catalog supports the array shape and registration exposes the task link panel
-  {
-    const internals = mod.__internals;
-    const listed = await internals.listScheduledTasks({
-      remote: { schedule: { catalog: async () => ({ ok: true, value: [{ id: 'a' }] }) } },
-    });
-    assert.equal(listed.ok, true);
-    assert.deepEqual(listed.tasks, [{ id: 'a' }]);
-    const unavailable = await internals.listScheduledTasks({});
-    assert.equal(unavailable.ok, false);
-
-    const h = makeHarness('current');
+    const h = makeHarness('new');
+    mod.__internals.forgetOrigin('s-new');
     mod.apply(h.ctx);
-    const main = h.calls.slots['main:topic-router-links'];
-    const side = h.calls.slots['sidebar.panellist:topic-router-links'];
-    assert.ok(main, 'main panel registered');
-    assert.equal(main.key, 'topic-router-links');
-    assert.ok(side, 'sidebar entry registered');
-    assert.equal(side.label(), '任务关联');
-    assert.equal(side.order, 15);
-    assert.match(textOf(main.component()), /任务关联/);
-    assert.match(textOf(main.component()), /不改执行时间/);
-    const vnode = h.calls.slot.component();
-    const linksButton = findNode(vnode, (n) => n.type === 'button' && textOf(n) === '任务关联');
-    assert.ok(linksButton, 'status pill exposes task link button');
-    linksButton.props.onClick({ preventDefault() {}, stopPropagation() {} });
-    assert.deepEqual(h.calls.panels, ['topic-router-links']);
-    assert.deepEqual(h.calls.open, []);
+    await callSend(h, 's-cur', '帮我处理一个全新话题，这次分开做');
+    assert.equal(h.calls.send[0].sessionId, 's-new');
+    assert.deepEqual(mod.__internals.originOf('s-new'), {
+      sessionId: 's-cur', title: '当前任务', at: mod.__internals.originOf('s-new').at,
+    });
+    fakeReact.resetHooks();
+    const vnode = fakeReact.render(h.calls.slot.component);
+    assert.match(textOf(vnode), /已新建会话「新话题」并发送/);
+    const relink = findNode(vnode, (node) => node.type === 'button' && textOf(node) === '并回原会话');
+    assert.ok(relink, 'status pill exposes 并回原会话');
+    const arrow = findNode(vnode, (node) => node.type === 'button' && node.props['aria-label'] === '选择要并回到哪个对话');
+    assert.ok(arrow, 'status pill exposes target arrow next to 并回原会话');
+    relink.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await delay(30);
+    assert.deepEqual(h.calls.merge, [{ sourceSessionId: 's-new', targetSessionId: 's-cur' }]);
+    assert.deepEqual(h.calls.open, ['s-cur']);
+    assert.equal(h.calls.refresh, 2);
+    assert.equal(mod.__internals.originOf('s-new'), null);
+    assert.match(textOf(fakeReact.render(h.calls.slot.component)), /已并回「当前任务」/);
     h.cleanup();
   }
 
-  // 18. router-home project messages stay put unless the user explicitly asks to switch sessions
+  // 17. typing “关联回去” moves the current conversation to its remembered origin without calling the classifier
   {
-    const internals = mod.__internals;
-    assert.equal(internals.isRouterHomeAnchor('话题路由器（dsh-topic-router）', '每周日收集话题路由器的 GitHub 反馈'), true);
-    assert.equal(internals.isRouterHomeAnchor('话题路由器（dsh-topic-router）', '切到那个会话看看 GitHub 反馈'), false);
-    assert.equal(internals.isRouterHomeAnchor('普通任务', '看看话题路由器的 GitHub 反馈'), false);
-
-    const h = makeHarness('existing', {
-      listRows: {
-        's-router': {
-          id: 's-router', title: '话题路由器（dsh-topic-router）', displayTitle: '话题路由器（dsh-topic-router）',
-          blank: false, updatedAt: 500,
-        },
-        's-task': {
-          id: 's-task', title: '关联自动化任务 GitHub每周反馈收集', displayTitle: '关联自动化任务 GitHub每周反馈收集',
-          blank: false, updatedAt: 400,
-        },
-      },
-    });
+    const h = makeHarness('current');
+    mod.__internals.rememberOrigin('s-new-typed', { sessionId: 's-old', title: '旧任务' });
     mod.apply(h.ctx);
-    h.setClassifier(() => { throw new Error('router-home project anchor must not call classifier'); });
-    await callSend(h, 's-router', '帮我创建自动化任务，每周日访问 GitHub 收集话题路由器的反馈');
+    let accepted = 0;
+    await callSend(h, 's-new-typed', '关联回去', { accept: () => { accepted++; } });
+    assert.equal(accepted, 1, 'correction command settles the composer');
     assert.equal(h.calls.classifyBodies.length, 0);
-    assert.equal(h.calls.send[0].sessionId, 's-router');
-    assert.equal(h.calls.create.length, 0);
+    assert.equal(h.calls.send.length, 0);
+    assert.deepEqual(h.calls.merge, [{ sourceSessionId: 's-new-typed', targetSessionId: 's-old' }]);
+    assert.deepEqual(h.calls.open, ['s-old']);
+    assert.equal(mod.__internals.originOf('s-new-typed'), null);
+    h.cleanup();
+  }
 
-    h.setClassifier(async () => ({ target: 'existing', sessionId: 's-task', reason: '明确要求切换', confidence: 0.95 }));
-    await callSend(h, 's-router', '切到「关联自动化任务」会话，把任务关联改回来');
-    assert.equal(h.calls.classifyBodies.length, 1);
-    assert.equal(h.calls.send[1].sessionId, 's-task');
+  // 18. without a remembered origin, the arrow opens a picker of existing conversations
+  {
+    const h = makeHarness('current');
+    mod.__internals.forgetOrigin('s-cur');
+    mod.apply(h.ctx);
+    let accepted = 0;
+    await callSend(h, 's-cur', '关联回去', { accept: () => { accepted++; } });
+    assert.equal(accepted, 1);
+    assert.equal(h.calls.merge.length, 0);
+    assert.equal(h.calls.classifyBodies.length, 0);
+    fakeReact.resetHooks();
+    let vnode = fakeReact.render(h.calls.slot.component);
+    assert.match(textOf(vnode), /未找到原会话，请点「选择会话」选择要并回的对话/);
+    const arrow = findNode(vnode, (node) => node.type === 'button' && node.props['aria-label'] === '选择要并回到哪个对话');
+    assert.ok(arrow);
+    arrow.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    vnode = fakeReact.render(h.calls.slot.component);
+    const choice = findNode(vnode, (node) => node.type === 'button' && node.props.role === 'menuitem' && textOf(node) === '旧任务');
+    assert.ok(choice, 'picker lists other existing conversations');
+    assert.equal(findNode(vnode, (node) => node.props.role === 'menuitem' && textOf(node) === '当前任务'), null);
+    assert.equal(findNode(vnode, (node) => node.props.role === 'menuitem' && textOf(node) === 'Side conversation'), null);
+    assert.equal(findNode(vnode, (node) => node.props.role === 'menuitem' && textOf(node) === '已归档旧会话'), null);
+    choice.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await delay(30);
+    assert.deepEqual(h.calls.merge, [{ sourceSessionId: 's-cur', targetSessionId: 's-old' }]);
+    assert.deepEqual(h.calls.open, ['s-old']);
+    h.cleanup();
+  }
+
+  // 19. failed merge keeps the correction controls available with the server reason
+  {
+    const h = makeHarness('current', {
+      mergeResult: () => ({ ok: false, code: 'source_busy', error: '误建会话仍在生成回复，请等它完成后再关联回去' }),
+    });
+    mod.__internals.rememberOrigin('s-new-busy', { sessionId: 's-old', title: '旧任务' });
+    mod.apply(h.ctx);
+    await callSend(h, 's-new-busy', '并回原会话');
+    assert.deepEqual(h.calls.merge, [{ sourceSessionId: 's-new-busy', targetSessionId: 's-old' }]);
+    assert.deepEqual(h.calls.open, []);
+    assert.ok(mod.__internals.originOf('s-new-busy'), 'origin is kept for retry');
+    fakeReact.resetHooks();
+    const vnode = fakeReact.render(h.calls.slot.component);
+    assert.match(textOf(vnode), /请等它完成后再关联回去/);
+    assert.ok(findNode(vnode, (node) => node.type === 'button' && textOf(node) === '并回原会话'));
     h.cleanup();
   }
 

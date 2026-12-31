@@ -7,7 +7,7 @@
   "description": "Routes each new message to the right DSH conversation by topic.",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "topic-router", "conversation"],
   "scripts": {
-    "test": "node test/client.test.cjs"
+    "test": "node test/client.test.cjs && node test/merge-core.test.cjs && node --import ./test/register-merge-loader.mjs test/merge-host.test.cjs"
   },
   "exports": {
     ".": "./lib/index.js",
@@ -15,7 +15,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["lib/index.js", "lib/client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
+  "files": ["lib/index.js", "lib/client.js", "lib/merge-core.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
   "peerDependencies": {
     "@deepseek-ai/dsh-auxiliary-model": ">=0.2.0-rc.1",
     "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1"
