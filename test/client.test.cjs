@@ -28,7 +28,10 @@ function findNode(node, predicate) {
 }
 
 function makeHarness(classifyTarget, options = {}) {
-  const calls = { send: [], open: [], create: [], refresh: 0, retain: [], release: [], classifyBodies: [], slot: null, list: 0 };
+  const calls = {
+    send: [], open: [], create: [], refresh: 0, retain: [], release: [], classifyBodies: [],
+    slot: null, slots: {}, list: 0, panels: [], scheduleEdits: [],
+  };
   const snapshots = {};
   for (const id of ['s-old', 's-new']) snapshots[id] = { pendingSubmissions: options.pending?.[id] || [] };
   let cleanup = null;
@@ -101,13 +104,40 @@ function makeHarness(classifyTarget, options = {}) {
           ] } });
         },
       },
+      schedule: {
+        async catalog() {
+          return { ok: true, value: options.scheduleTasks || [] };
+        },
+        async edit(request) {
+          calls.scheduleEdits.push(request);
+          if (options.onScheduleEdit) return options.onScheduleEdit(request);
+          const task = (options.scheduleTasks || []).find((item) => item.id === request.id) || {};
+          return {
+            ok: true,
+            value: {
+              ...task,
+              target: { kind: 'session', sessionId: request.patch.target.sessionId },
+              updatedAt: '2026-12-31T14:00:00.000Z',
+            },
+          };
+        },
+      },
+      $on() { return () => {}; },
     },
     sessions,
+    layout: { selectPanel(id) { calls.panels.push(id); } },
     uiWorkspace: { openSession(id) { calls.open.push(id); return Promise.resolve(); } },
     slots: {
       inject(name, fn) { fn(); },
       register(spec, component) {
-        calls.slot = { name: spec.name, id: spec.id, order: spec.order, component };
+        const entry = {
+          name: spec.name, id: spec.id, key: spec.key, order: spec.order,
+          label: spec.label, component,
+        };
+        calls.slots[spec.name + ':' + (spec.id ?? spec.key)] = entry;
+        if (spec.name === 'conversation.composer.dock' && spec.id === 'topic-router-status') {
+          calls.slot = entry;
+        }
         return () => {};
       },
     },
@@ -146,7 +176,7 @@ function makeHarness(classifyTarget, options = {}) {
 
 const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
-  useState: (init) => [init, () => {}],
+  useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
   useEffect: (fn) => { fn(); },
 };
 
@@ -455,6 +485,137 @@ async function run() {
     assert.equal(h.calls.classifyBodies[0].current.title, '当前任务');
     assert.equal(h.calls.classifyBodies[0].candidates[0].title, '旧任务');
     assert.equal(h.calls.send[0].sessionId, 's-old');
+    h.cleanup();
+  }
+
+  // 15. relink target discovery skips blanks/subagents and prefers the router session
+  {
+    const internals = mod.__internals;
+    const snapshot = {
+      ids: ['s-old', 's-router', 's-blank', 's-child', 's-query'],
+      byId: {
+        's-old': { id: 's-old', title: '旧任务', blank: false, updatedAt: 100 },
+        's-router': { id: 's-router', displayTitle: '话题路由器（dsh-topic-router）', blank: false, updatedAt: 300 },
+        's-blank': { id: 's-blank', title: '', blank: true, updatedAt: 500 },
+        's-child': { id: 's-child', title: '话题路由器子任务', blank: false, parentSessionId: 's-router', updatedAt: 600 },
+        's-query': { id: 's-query', title: '话题路由器类插件查询', blank: false, updatedAt: 400 },
+      },
+    };
+    const options = internals.collectSessionOptions(snapshot);
+    assert.deepEqual(options.map((item) => item.sessionId), ['s-query', 's-router', 's-old']);
+    assert.equal(options.find((item) => item.sessionId === 's-router').title, '话题路由器（dsh-topic-router）');
+    assert.equal(internals.findRouterSession(options).sessionId, 's-router');
+    assert.equal(internals.findRouterSession([
+      { sessionId: 's-other', title: '普通话题' },
+    ]), null);
+    assert.equal(internals.taskTargetTitle({ target: { kind: 'session', sessionId: 's-router' } }, options), '「话题路由器（dsh-topic-router）」');
+    assert.equal(internals.taskTargetTitle({ target: { kind: 'session', sessionId: 'missing' } }, options), '会话 missing');
+    assert.equal(internals.taskTargetTitle({ target: { kind: 'new_once' } }, options), '首次运行时新建会话');
+  }
+
+  // 16. relinking only submits the target patch and surfaces conflict/missing/network errors
+  {
+    const internals = mod.__internals;
+    const task = {
+      id: 'task-weekly', title: '话题路由器 GitHub 每周反馈汇总',
+      status: 'active', target: { kind: 'new', create: { title: '反馈' } },
+      updatedAt: '2026-12-31T13:00:00.000Z',
+    };
+    const edits = [];
+    const ok = await internals.relinkScheduleTask({
+      remote: { schedule: { edit: async (request) => {
+        edits.push(request);
+        return { ok: true, value: { ...task, target: request.patch.target, updatedAt: '2026-12-31T14:00:00.000Z' } };
+      } } },
+    }, task, 's-router');
+    assert.equal(ok.ok, true);
+    assert.deepEqual(edits, [{
+      id: 'task-weekly', action: 'update', patch: { target: { kind: 'session', sessionId: 's-router' } },
+      expectedUpdatedAt: '2026-12-31T13:00:00.000Z',
+    }]);
+    assert.deepEqual(ok.task.target, { kind: 'session', sessionId: 's-router' });
+
+    const conflict = await internals.relinkScheduleTask({
+      remote: { schedule: { edit: async () => ({ ok: true, value: { code: 'schedule_conflict' } }) } },
+    }, task, 's-router');
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.kind, 'conflict');
+    assert.match(conflict.message, /刷新/);
+
+    const missing = await internals.relinkScheduleTask({
+      remote: { schedule: { edit: async () => ({ ok: true, value: { code: 'schedule_not_found' } }) } },
+    }, task, 's-router');
+    assert.equal(missing.ok, false);
+    assert.equal(missing.kind, 'missing');
+
+    const failed = await internals.relinkScheduleTask({
+      remote: { schedule: { edit: async () => ({ ok: false, error: { message: 'network down' } }) } },
+    }, task, 's-router');
+    assert.equal(failed.ok, false);
+    assert.match(failed.message, /network down/);
+  }
+
+  // 17. task catalog supports the array shape and registration exposes the task link panel
+  {
+    const internals = mod.__internals;
+    const listed = await internals.listScheduledTasks({
+      remote: { schedule: { catalog: async () => ({ ok: true, value: [{ id: 'a' }] }) } },
+    });
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.tasks, [{ id: 'a' }]);
+    const unavailable = await internals.listScheduledTasks({});
+    assert.equal(unavailable.ok, false);
+
+    const h = makeHarness('current');
+    mod.apply(h.ctx);
+    const main = h.calls.slots['main:topic-router-links'];
+    const side = h.calls.slots['sidebar.panellist:topic-router-links'];
+    assert.ok(main, 'main panel registered');
+    assert.equal(main.key, 'topic-router-links');
+    assert.ok(side, 'sidebar entry registered');
+    assert.equal(side.label(), '任务关联');
+    assert.equal(side.order, 15);
+    assert.match(textOf(main.component()), /任务关联/);
+    assert.match(textOf(main.component()), /不改执行时间/);
+    const vnode = h.calls.slot.component();
+    const linksButton = findNode(vnode, (n) => n.type === 'button' && textOf(n) === '任务关联');
+    assert.ok(linksButton, 'status pill exposes task link button');
+    linksButton.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(h.calls.panels, ['topic-router-links']);
+    assert.deepEqual(h.calls.open, []);
+    h.cleanup();
+  }
+
+  // 18. router-home project messages stay put unless the user explicitly asks to switch sessions
+  {
+    const internals = mod.__internals;
+    assert.equal(internals.isRouterHomeAnchor('话题路由器（dsh-topic-router）', '每周日收集话题路由器的 GitHub 反馈'), true);
+    assert.equal(internals.isRouterHomeAnchor('话题路由器（dsh-topic-router）', '切到那个会话看看 GitHub 反馈'), false);
+    assert.equal(internals.isRouterHomeAnchor('普通任务', '看看话题路由器的 GitHub 反馈'), false);
+
+    const h = makeHarness('existing', {
+      listRows: {
+        's-router': {
+          id: 's-router', title: '话题路由器（dsh-topic-router）', displayTitle: '话题路由器（dsh-topic-router）',
+          blank: false, updatedAt: 500,
+        },
+        's-task': {
+          id: 's-task', title: '关联自动化任务 GitHub每周反馈收集', displayTitle: '关联自动化任务 GitHub每周反馈收集',
+          blank: false, updatedAt: 400,
+        },
+      },
+    });
+    mod.apply(h.ctx);
+    h.setClassifier(() => { throw new Error('router-home project anchor must not call classifier'); });
+    await callSend(h, 's-router', '帮我创建自动化任务，每周日访问 GitHub 收集话题路由器的反馈');
+    assert.equal(h.calls.classifyBodies.length, 0);
+    assert.equal(h.calls.send[0].sessionId, 's-router');
+    assert.equal(h.calls.create.length, 0);
+
+    h.setClassifier(async () => ({ target: 'existing', sessionId: 's-task', reason: '明确要求切换', confidence: 0.95 }));
+    await callSend(h, 's-router', '切到「关联自动化任务」会话，把任务关联改回来');
+    assert.equal(h.calls.classifyBodies.length, 1);
+    assert.equal(h.calls.send[1].sessionId, 's-task');
     h.cleanup();
   }
 
