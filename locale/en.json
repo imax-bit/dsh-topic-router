@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Topic Router",
+    "description": "Silently routes a new message to an existing background conversation or a newly created conversation when the topic or software changes, without switching the current view.",
+    "detail": "docs/DETAIL.md"
+  }
+}
